@@ -8,6 +8,189 @@
 
 #include <filesystem>
 
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+static const char* const LUA_U64_METATABLE = "qbox.uint64";
+
+static int lua_pushu64(lua_State* L, uint64_t val)
+{
+    *static_cast<uint64_t*>(lua_newuserdata(L, sizeof(uint64_t))) = val;
+    luaL_setmetatable(L, LUA_U64_METATABLE);
+    return 1;
+}
+
+static int lua_u64_tostring(lua_State* L)
+{
+    auto* v = static_cast<uint64_t*>(luaL_checkudata(L, 1, LUA_U64_METATABLE));
+    lua_pushfstring(L, "%s", std::to_string(*v).c_str());
+    return 1;
+}
+
+static int lua_u64(lua_State* L)
+{
+    if (luaL_testudata(L, 1, LUA_U64_METATABLE)) {
+        lua_settop(L, 1);
+        return 1;
+    }
+
+    uint64_t val;
+    if (lua_type(L, 1) == LUA_TSTRING) {
+        const char* s = lua_tostring(L, 1);
+        char* end = nullptr;
+        errno = 0;
+        val = std::strtoull(s, &end, 0);
+        // strtoull accepts a leading '-' (and wraps), an empty string or trailing garbage
+        if (errno == ERANGE || end == s || *end != '\0' || std::strchr(s, '-')) {
+            return luaL_argerror(L, 1, "not an unsigned 64 bit integer");
+        }
+    } else {
+        // wraps to the bit pattern: -1 gives 0xffffffffffffffff
+        val = static_cast<uint64_t>(luaL_checkinteger(L, 1));
+    }
+
+    return lua_pushu64(L, val);
+}
+
+/*
+ * Arithmetic on a u64. The operands are u64 or Lua integers (a Lua integer counts as its bit
+ * pattern, -1 is 0xffffffffffffffff), the result is a u64 and wraps modulo 2^64. A float is an
+ * error, as is '/' which would give one: use '//'.
+ */
+static uint64_t lua_u64_operand(lua_State* L, int idx)
+{
+    if (auto* v = static_cast<uint64_t*>(luaL_testudata(L, idx, LUA_U64_METATABLE))) return *v;
+    if (lua_isinteger(L, idx)) return static_cast<uint64_t>(lua_tointeger(L, idx));
+    luaL_error(L, "attempt to perform arithmetic between a u64 and a %s (needs an integer or a u64)",
+               lua_type(L, idx) == LUA_TNUMBER ? "float" : luaL_typename(L, idx));
+    return 0; // not reached
+}
+
+// logical shift, like the Lua ones: a negative count shifts the other way, 64 or more gives 0
+static uint64_t lua_u64_shl(uint64_t x, uint64_t n)
+{
+    const int64_t count = static_cast<int64_t>(n);
+    if (count <= -64 || count >= 64) return 0;
+    return count >= 0 ? x << count : x >> -count;
+}
+
+enum lua_u64_op {
+    U64_ADD,
+    U64_SUB,
+    U64_MUL,
+    U64_IDIV,
+    U64_MOD,
+    U64_AND,
+    U64_OR,
+    U64_XOR,
+    U64_SHL,
+    U64_SHR,
+    U64_UNM,
+    U64_BNOT
+};
+
+static int lua_u64_arith(lua_State* L)
+{
+    const auto op = static_cast<lua_u64_op>(lua_tointeger(L, lua_upvalueindex(1)));
+    // for the unary operators Lua passes the operand twice
+    const uint64_t a = lua_u64_operand(L, 1);
+    const uint64_t b = lua_u64_operand(L, 2);
+
+    switch (op) {
+    case U64_ADD:
+        return lua_pushu64(L, a + b);
+    case U64_SUB:
+        return lua_pushu64(L, a - b);
+    case U64_MUL:
+        return lua_pushu64(L, a * b);
+    case U64_IDIV:
+        if (b == 0) return luaL_error(L, "attempt to perform 'n//0'");
+        return lua_pushu64(L, a / b);
+    case U64_MOD:
+        if (b == 0) return luaL_error(L, "attempt to perform 'n%%0'");
+        return lua_pushu64(L, a % b);
+    case U64_AND:
+        return lua_pushu64(L, a & b);
+    case U64_OR:
+        return lua_pushu64(L, a | b);
+    case U64_XOR:
+        return lua_pushu64(L, a ^ b);
+    case U64_SHL:
+        return lua_pushu64(L, lua_u64_shl(a, b));
+    case U64_SHR:
+        return lua_pushu64(L, lua_u64_shl(a, 0 - b));
+    case U64_UNM:
+        return lua_pushu64(L, 0 - a);
+    case U64_BNOT:
+        return lua_pushu64(L, ~a);
+    }
+    return 0; // not reached
+}
+
+static int lua_u64_div(lua_State* L)
+{
+    return luaL_error(L, "attempt to divide a u64 with '/', which gives a float: use '//'");
+}
+
+// unsigned comparison, the upvalue tells '<=' from '<'
+static int lua_u64_compare(lua_State* L)
+{
+    const bool or_equal = lua_tointeger(L, lua_upvalueindex(1)) != 0;
+    const uint64_t a = lua_u64_operand(L, 1);
+    const uint64_t b = lua_u64_operand(L, 2);
+    lua_pushboolean(L, or_equal ? a <= b : a < b);
+    return 1;
+}
+
+// Lua only calls __eq for two userdata (u64 == 5 is always false)
+static int lua_u64_eq(lua_State* L)
+{
+    auto* a = static_cast<uint64_t*>(luaL_testudata(L, 1, LUA_U64_METATABLE));
+    auto* b = static_cast<uint64_t*>(luaL_testudata(L, 2, LUA_U64_METATABLE));
+    lua_pushboolean(L, a && b && *a == *b);
+    return 1;
+}
+
+static void lua_register_u64(lua_State* L)
+{
+    if (luaL_newmetatable(L, LUA_U64_METATABLE)) {
+        static const struct {
+            const char* name;
+            lua_CFunction fn;
+            lua_Integer arg; // the upvalue
+        } metamethods[] = {
+            { "__tostring", lua_u64_tostring, 0 },
+            { "__add", lua_u64_arith, U64_ADD },
+            { "__sub", lua_u64_arith, U64_SUB },
+            { "__mul", lua_u64_arith, U64_MUL },
+            { "__idiv", lua_u64_arith, U64_IDIV },
+            { "__mod", lua_u64_arith, U64_MOD },
+            { "__band", lua_u64_arith, U64_AND },
+            { "__bor", lua_u64_arith, U64_OR },
+            { "__bxor", lua_u64_arith, U64_XOR },
+            { "__shl", lua_u64_arith, U64_SHL },
+            { "__shr", lua_u64_arith, U64_SHR },
+            { "__unm", lua_u64_arith, U64_UNM },
+            { "__bnot", lua_u64_arith, U64_BNOT },
+            { "__div", lua_u64_div, 0 },
+            { "__eq", lua_u64_eq, 0 },
+            { "__lt", lua_u64_compare, 0 },
+            { "__le", lua_u64_compare, 1 },
+        };
+        for (const auto& m : metamethods) {
+            lua_pushinteger(L, m.arg);
+            lua_pushcclosure(L, m.fn, 1);
+            lua_setfield(L, -2, m.name);
+        }
+    }
+    lua_pop(L, 1);
+    lua_pushcfunction(L, lua_u64);
+    lua_setglobal(L, "u64");
+}
+
 int lua_cci_get_val(lua_State* L)
 {
     if (!lua_checkstack(L, 1)) {
@@ -41,7 +224,8 @@ int lua_cci_get_val(lua_State* L)
     } else if (cci_val.is_uint()) {
         lua_pushinteger(L, static_cast<lua_Integer>(cci_val.get_uint()));
     } else if (cci_val.is_uint64()) {
-        lua_pushinteger(L, static_cast<lua_Integer>(cci_val.get_uint64()));
+        // only above INT64_MAX (is_int64() took the rest), where a Lua integer would be negative
+        lua_pushu64(L, cci_val.get_uint64());
     } else if (cci_val.is_double()) {
         lua_pushnumber(L, static_cast<lua_Number>(cci_val.get_double()));
     } else if (cci_val.is_string()) {
@@ -110,6 +294,7 @@ int gs::LuaFile_Tool::config(cci::cci_broker_handle a_broker, const char* a_conf
     lua_setglobal(L, "config_chunk");
     lua_pushcfunction(L, lua_cci_get_val);
     lua_setglobal(L, "GET");
+    lua_register_u64(L);
 
     /**
      * To set lua global variables set_g_vars_from_cmdline() can be called here:
@@ -315,9 +500,23 @@ int gs::LuaFile_Tool::setParamsFromLuaTable(cci::cci_broker_handle a_broker, lua
             }
             break;
 
+        case LUA_TUSERDATA:
+            if (auto* u64 = static_cast<uint64_t*>(luaL_testudata(L, -1, LUA_U64_METATABLE))) {
+                // an unsigned integer, marked by u64() in the Lua file
+                cci::cci_value val(static_cast<uint64_t>(*u64));
+                std::string keys = key;
+                a_broker.set_preset_cci_value(rel(keys), val);
+                if (GC_LUA_VERBOSE) {
+                    SCP_INFO(()) << "(SET uint64) " << rel(keys).c_str() << " = " << val.to_json().c_str();
+                }
+                if (should_inc_integer_index_count) ++integer_index_count;
+            } else if (GC_LUA_DEBUG) {
+                SCP_INFO(()) << "(" << lua_typename(L, lua_type(L, -1)) << ") " << key;
+            }
+            break;
+
         case LUA_TFUNCTION:
         case LUA_TNIL:
-        case LUA_TUSERDATA:
         case LUA_TTHREAD:
         case LUA_TLIGHTUSERDATA:
         default:

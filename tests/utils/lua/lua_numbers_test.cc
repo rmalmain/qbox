@@ -55,6 +55,13 @@ int64_t get_i64(const std::string& name)
     return v.is_int64() ? v.get_int64() : 0;
 }
 
+bool get_bool(const std::string& name)
+{
+    cci::cci_value v = get(name);
+    EXPECT_TRUE(v.is_bool()) << name << " = " << v.to_json();
+    return v.is_bool() ? v.get_bool() : false;
+}
+
 double get_double(const std::string& name)
 {
     cci::cci_value v = get(name);
@@ -120,6 +127,88 @@ TEST(luautils_numbers, hex_literals_wrap_in_lua)
     EXPECT_EQ(get_i64("wrapped"), -1);
 }
 
+TEST(luautils_numbers, u64_marks_an_unsigned_integer)
+{
+    // Not representable as an int64: the value is only an uint64 in the configuration
+    for (const char* n : { "u64_max", "u64_msb", "u64_from_negative", "u64_decimal", "u64_hex_string" }) {
+        EXPECT_FALSE(get(n).is_int64()) << n << " = " << get(n).to_json();
+    }
+
+    EXPECT_EQ(get_u64("u64_max"), 0xffffffffffffffffull);
+    EXPECT_EQ(get_u64("u64_msb"), 0x8000000000000000ull);
+    EXPECT_EQ(get_u64("u64_from_negative"), 0xffffffffffffffffull);
+    EXPECT_EQ(get_u64("u64_decimal"), 18446744073709551615ull);
+    EXPECT_EQ(get_u64("u64_hex_string"), 0x8000000000000001ull);
+}
+
+TEST(luautils_numbers, u64_arithmetic)
+{
+    // unsigned, wraps modulo 2^64, and the result stays a u64
+    EXPECT_EQ(get_u64("u64_add"), 0xffff000000001000ull);
+    EXPECT_EQ(get_u64("u64_add_lhs"), 0xffff000000001000ull);
+    EXPECT_EQ(get_u64("u64_add_wrap"), 1u);
+    EXPECT_EQ(get_u64("u64_sub_wrap"), 0xffffffffffffffffull);
+    EXPECT_EQ(get_u64("u64_mul_wrap"), 4u);
+    // as signed integers these would be -1 // 2 = -1 and -1 % 10 = 9
+    EXPECT_EQ(get_u64("u64_idiv"), 0x7fffffffffffffffull);
+    EXPECT_EQ(get_u64("u64_mod"), 5u);
+
+    EXPECT_EQ(get_u64("u64_and"), 0xff00u);
+    EXPECT_EQ(get_u64("u64_or"), 0x8000000000000001ull);
+    EXPECT_EQ(get_u64("u64_xor"), 0xffffffffffffff00ull);
+    EXPECT_EQ(get_u64("u64_shl"), 0x8000000000000000ull);
+    EXPECT_EQ(get_u64("u64_shr"), 1u); // logical shift
+    EXPECT_EQ(get_u64("u64_shr_negative"), 0x8000000000000000ull);
+    EXPECT_EQ(get_u64("u64_shl_big"), 0u);
+    EXPECT_EQ(get_u64("u64_neg"), 0xffffffffffffffffull);
+    EXPECT_EQ(get_u64("u64_bnot"), 0xffffffffffffffffull);
+    EXPECT_EQ(get_u64("u64_chain"), 0xffff000000001000ull);
+
+    // the result is a real u64 even if it has bit 63 set: not an int64
+    EXPECT_FALSE(get("u64_add").is_int64());
+    EXPECT_FALSE(get("u64_sub_wrap").is_int64());
+}
+
+TEST(luautils_numbers, u64_comparison)
+{
+    EXPECT_TRUE(get_bool("u64_gt"));
+    EXPECT_TRUE(get_bool("u64_lt"));
+    EXPECT_TRUE(get_bool("u64_le"));
+    EXPECT_TRUE(get_bool("u64_eq"));
+    EXPECT_TRUE(get_bool("u64_ne"));
+    EXPECT_FALSE(get_bool("u64_eq_integer"));
+    // a plain integer with bit 63 set is negative: the comparison is signed
+    EXPECT_FALSE(get_bool("signed_gt"));
+}
+
+TEST(luautils_numbers, get_gives_a_u64_above_2_pow_63)
+{
+    // get_in_big is an uint64 above INT64_MAX: GET() gives a u64, not a negative Lua integer
+    EXPECT_EQ(get("get_big_type").get_string(), "userdata");
+    // so it is written back as an uint64 and keeps its unsigned arithmetic
+    EXPECT_EQ(get_u64("get_big"), 0xffffffffffffffffull);
+    EXPECT_EQ(get_u64("get_big_sub"), 0xffffffffffffff00ull);
+
+    // below that it is a plain integer
+    EXPECT_EQ(get("get_small_type").get_string(), "integer");
+    EXPECT_EQ(get_u64("get_small"), 0x7fffffffffffffffull);
+}
+
+TEST(luautils_numbers, u64_below_2_pow_63_is_also_a_signed_integer)
+{
+    EXPECT_EQ(get_u64("u64_small"), 42u);
+    // an int64_t or int parameter can be set from it too
+    EXPECT_EQ(get_i64("u64_small"), 42);
+}
+
+TEST(luautils_numbers, u64_in_tables)
+{
+    EXPECT_EQ(get_u64("u64_blk.regs.mask"), 0xffffffffffffffffull);
+    // Lua tables are 1-based, the keys are 0-based
+    EXPECT_EQ(get_u64("u64_list.0"), 0xffffffffffffffffull);
+    EXPECT_EQ(get_u64("u64_list.1"), 1u);
+}
+
 int sc_main(int argc, char* argv[])
 {
     scp::LoggingGuard logging_guard(scp::LogConfig().logAsync(false).logLevel(scp::log::DBGTRACE));
@@ -128,6 +217,10 @@ int sc_main(int argc, char* argv[])
     cci::cci_originator orig{ "sc_main" };
     cci::cci_broker_handle broker_h = m_broker.create_broker_handle(orig);
     g_broker = &broker_h;
+
+    // read by GET() in numbers.lua
+    broker_h.set_preset_cci_value("get_in_big", cci::cci_value(static_cast<uint64_t>(0xffffffffffffffffull)));
+    broker_h.set_preset_cci_value("get_in_small", cci::cci_value(static_cast<uint64_t>(0x7fffffffffffffffull)));
 
     gs::LuaFile_Tool lua;
     if (lua.config(broker_h, LUA_NUMBERS_FILE) < 0) {
