@@ -22,6 +22,7 @@
 
 #include <scp/report.h>
 #include <cci_configuration>
+#include <lua_integer.h>
 #include <iostream>
 #include <string>
 #include <vector>

@@ -215,7 +215,7 @@ T cci_get(cci::cci_broker_handle broker, std::string name)
     T ret{};
     cci_value v = cci_get(broker, name);
 
-    if (!v.template try_get<T>(ret)) {
+    if (!cci_try_get(v, ret)) {
         SCP_ERR("cciutils.cci_get") << "Unable to get parameter " << name << "\nIs your config file up-to-date?";
     }
     return ret;
@@ -227,7 +227,7 @@ T cci_get_d(cci::cci_broker_handle broker, std::string name, T default_val)
     T ret{};
     cci_value v = cci_get(broker, name);
 
-    if (!v.template try_get<T>(ret)) {
+    if (!cci_try_get(v, ret)) {
         return default_val;
     }
     return ret;
@@ -236,7 +236,7 @@ T cci_get_d(cci::cci_broker_handle broker, std::string name, T default_val)
 template <typename T>
 bool cci_get(cci::cci_broker_handle broker, std::string name, T& param)
 {
-    return cci_get(broker, name).try_get<T>(param);
+    return cci_try_get(cci_get(broker, name), param);
 }
 
 class HelpSingleton : public sc_core::sc_module
@@ -353,6 +353,17 @@ protected:
 
     std::unordered_set<std::string> m_initialized;
     std::function<void(std::string)> m_uninitialized_cb;
+    std::unordered_map<std::string, const std::type_info*> m_lua_integer_presets;
+
+    const std::type_info* lua_integer_type(const std::string& name) const
+    {
+        if (auto* param = get_orig_param(name)) {
+            return &param->get_type_info();
+        }
+
+        auto it = m_lua_integer_presets.find(name);
+        return it == m_lua_integer_presets.end() ? nullptr : it->second;
+    }
 
     friend class cci_value_converter<ConfigurableBroker>;
 
@@ -617,6 +628,10 @@ public:
         if (sendToParent(parname)) {
             return m_parent.has_preset_value(parname);
         } else {
+            if (m_lua_integer_presets.count(parname) && !lua_integer_type(parname)) {
+                return false;
+            }
+
             return consuming_broker::has_preset_value(parname);
         }
     }
@@ -626,7 +641,14 @@ public:
         if (sendToParent(parname)) {
             return m_parent.get_preset_cci_value(parname);
         } else {
-            return consuming_broker::get_preset_cci_value(parname);
+            cci_value value = consuming_broker::get_preset_cci_value(parname);
+            if (m_lua_integer_presets.count(parname)) {
+                if (auto* type = lua_integer_type(parname)) {
+                    return LuaInteger{value.get_int64()}.convert(*type);
+                }
+            }
+
+            return value;
         }
     }
 
@@ -655,6 +677,25 @@ public:
         if (sendToParent(par->name())) {
             return m_parent.add_param(par);
         } else {
+            auto it = m_lua_integer_presets.find(par->name());
+            if (it != m_lua_integer_presets.end()) {
+                auto clear_type = [&] {
+                    auto it = m_lua_integer_presets.find(par->name());
+                    if (it != m_lua_integer_presets.end()) {
+                        it->second = nullptr;
+                    }
+                };
+
+                it->second = &par->get_type_info();
+
+                try {
+                    par->reset();
+                } catch (...) {
+                    clear_type();
+                    throw;
+                }
+                clear_type();
+            }
             m_unignored.erase(par->name());
             return consuming_broker::add_param(par);
         }
@@ -728,13 +769,26 @@ public:
         if (sendToParent(parname)) {
             return m_parent.set_preset_cci_value(parname, cci_value, originator);
         } else {
+            cci::cci_value value = cci_value;
+            LuaInteger integer{};
+            const bool lua_integer = value.try_get(integer);
+            if (lua_integer) {
+                value = cci::cci_value(integer.get_value());
+            }
+
             // consuming_broker rejects writes to locked preset values. Keep the
             // enumeration cache consistent with the value it retains.
             if (locked.find(parname) == locked.end()) {
+                if (lua_integer && integer.get_value() < 0) {
+                    m_lua_integer_presets.try_emplace(parname, nullptr);
+                } else {
+                    m_lua_integer_presets.erase(parname);
+                }
+
                 m_unignored.insert(parname);
-                m_unignored_values[parname] = cci_value;
+                m_unignored_values[parname] = value;
             }
-            return consuming_broker::set_preset_cci_value(parname, cci_value, originator);
+            return consuming_broker::set_preset_cci_value(parname, value, originator);
         }
     }
 
